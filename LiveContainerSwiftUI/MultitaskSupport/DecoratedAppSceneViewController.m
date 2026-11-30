@@ -8,6 +8,20 @@
 #import "../../LiveContainer/Localization.h"
 #import "utils.h"
 
+// UIInterfaceOrientationIsValidInterfaceOrientation is no longer provided by the iOS 27 SDK,
+// so keep our own check instead of relying on the removed macro.
+static BOOL LCIsValidInterfaceOrientation(UIInterfaceOrientation orientation) {
+    switch(orientation) {
+        case UIInterfaceOrientationPortrait:
+        case UIInterfaceOrientationPortraitUpsideDown:
+        case UIInterfaceOrientationLandscapeLeft:
+        case UIInterfaceOrientationLandscapeRight:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
 @interface DecoratedAppSceneViewController()
 @property(nonatomic) NSArray* activatedVerticalConstraints;
 @property(nonatomic) NSString* dataUUID;
@@ -118,7 +132,7 @@
 /// inside a portrait window and only a corner of the content is visible. Rotate the host scene to
 /// match the guest so the window/scene geometry (and all frame math below) line up again.
 - (void)syncHostOrientationWithGuestOrientation:(UIInterfaceOrientation)guestOrientation {
-    if(!UIInterfaceOrientationIsValidInterfaceOrientation(guestOrientation)) {
+    if(!LCIsValidInterfaceOrientation(guestOrientation)) {
         return;
     }
     // Keep the previous behaviour on iPad where apps are already windowed per scene.
@@ -130,7 +144,7 @@
         return;
     }
     UIInterfaceOrientation hostOrientation = windowScene.interfaceOrientation;
-    if(!UIInterfaceOrientationIsValidInterfaceOrientation(hostOrientation)) {
+    if(!LCIsValidInterfaceOrientation(hostOrientation)) {
         return;
     }
     // Only act when one side is landscape and the other is not. Within the same family the
