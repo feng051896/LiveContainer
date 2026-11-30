@@ -180,6 +180,15 @@ static void UIKitGuestHooksInit() {
         if(class_getInstanceMethod(UIDevice.class, NSSelectorFromString(@"setOrientation:"))) {
             swizzle(UIDevice.class, NSSelectorFromString(@"setOrientation:"), @selector(hook_setOrientation:));
         }
+        // UIDevice inherits setValue:forKey: from NSObject, so add a UIDevice-owned copy before
+        // exchanging it to avoid swizzling KVC for every class in the process.
+        Method originalSetValue = class_getInstanceMethod(UIDevice.class, @selector(setValue:forKey:));
+        if(originalSetValue) {
+            class_addMethod(UIDevice.class, @selector(setValue:forKey:),
+                            method_getImplementation(originalSetValue),
+                            method_getTypeEncoding(originalSetValue));
+            swizzle(UIDevice.class, @selector(setValue:forKey:), @selector(hook_setValue:forKey:));
+        }
         swizzle(UIViewController.class, @selector(viewWillTransitionToSize:withTransitionCoordinator:), @selector(hook_viewWillTransitionToSize:withTransitionCoordinator:));
     }
 }
@@ -984,6 +993,14 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 - (void)hook_setOrientation:(UIDeviceOrientation)orientation {
     [self hook_setOrientation:orientation];
     LCRequestSceneOrientation((UIInterfaceOrientation)orientation, @"UIDevice.setOrientation");
+}
+
+- (void)hook_setValue:(id)value forKey:(NSString *)key {
+    [self hook_setValue:value forKey:key];
+    if([key isEqualToString:@"orientation"] && [value isKindOfClass:NSNumber.class]) {
+        LCRequestSceneOrientation((UIInterfaceOrientation)[value integerValue],
+                                  @"UIDevice setValue:forKey:orientation");
+    }
 }
 
 @end
