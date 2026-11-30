@@ -9,6 +9,116 @@ UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
 NSMutableArray<NSString*>* LCSupportedUrlSchemes = nil;
 BOOL launchURLProcessed = NO;
 
+// Orientations the guest app declares in its own Info.plist. LiveContainer's process is launched
+// with LiveContainer's Info.plist, so some apps end up with a scene that only allows the
+// orientations of the host even though they declare landscape support themselves.
+static UIInterfaceOrientationMask LCGuestDeclaredOrientations = 0;
+
+static UIInterfaceOrientationMask LCOrientationMaskFromNames(NSArray *orientations) {
+    UIInterfaceOrientationMask mask = 0;
+    for(NSString *name in orientations) {
+        if([name isEqualToString:@"UIInterfaceOrientationPortrait"]) {
+            mask |= UIInterfaceOrientationMaskPortrait;
+        } else if([name isEqualToString:@"UIInterfaceOrientationPortraitUpsideDown"]) {
+            mask |= UIInterfaceOrientationMaskPortraitUpsideDown;
+        } else if([name isEqualToString:@"UIInterfaceOrientationLandscapeLeft"]) {
+            mask |= UIInterfaceOrientationMaskLandscapeLeft;
+        } else if([name isEqualToString:@"UIInterfaceOrientationLandscapeRight"]) {
+            mask |= UIInterfaceOrientationMaskLandscapeRight;
+        }
+    }
+    return mask;
+}
+
+static UIInterfaceOrientationMask LCCurrentGuestDeclaredOrientations(void) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    NSArray *orientations = info[@"UISupportedInterfaceOrientations"];
+    if([UIDevice.currentDevice userInterfaceIdiom] == UIUserInterfaceIdiomPad &&
+       info[@"UISupportedInterfaceOrientations~ipad"]) {
+        orientations = info[@"UISupportedInterfaceOrientations~ipad"];
+    }
+    return LCOrientationMaskFromNames(orientations);
+}
+
+static UIInterfaceOrientationMask LCGuestDeclaredOrientationsMask(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        LCGuestDeclaredOrientations = LCCurrentGuestDeclaredOrientations();
+        NSLog(@"[LiveContainer] guest declared orientations: %lu", (unsigned long)LCGuestDeclaredOrientations);
+    });
+    return LCGuestDeclaredOrientations;
+}
+
+static UIInterfaceOrientationMask LCMaskForInterfaceOrientation(UIInterfaceOrientation orientation) {
+    switch(orientation) {
+        case UIInterfaceOrientationPortrait:
+            return UIInterfaceOrientationMaskPortrait;
+        case UIInterfaceOrientationPortraitUpsideDown:
+            return UIInterfaceOrientationMaskPortraitUpsideDown;
+        case UIInterfaceOrientationLandscapeLeft:
+            return UIInterfaceOrientationMaskLandscapeLeft;
+        case UIInterfaceOrientationLandscapeRight:
+            return UIInterfaceOrientationMaskLandscapeRight;
+        default:
+            return 0;
+    }
+}
+
+static UIWindowScene* LCActiveWindowScene(void) {
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        if(scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if([scene isKindOfClass:UIWindowScene.class]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
+// Legacy apps rotate by assigning UIDevice.orientation or UIApplication.statusBarOrientation.
+// Both are no-ops for scene based apps on modern iOS, so forward such requests to the scene.
+static void LCRequestSceneOrientationMask(UIInterfaceOrientationMask mask, NSString *reason) {
+    if(mask == 0) {
+        return;
+    }
+    UIWindowScene *scene = LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    UIInterfaceOrientationMask currentMask = LCMaskForInterfaceOrientation(scene.interfaceOrientation);
+    if(currentMask != 0 && (mask & currentMask) == currentMask) {
+        return;
+    }
+    static UIInterfaceOrientationMask lastRequestedMask = 0;
+    static CFTimeInterval lastRequestedTime = 0;
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if(lastRequestedMask == mask && now - lastRequestedTime < 0.3) {
+        return;
+    }
+    lastRequestedMask = mask;
+    lastRequestedTime = now;
+    NSLog(@"[LiveContainer] %@ requested orientation mask %lu, current scene %ld, scene bounds %@",
+          reason, (unsigned long)mask, (long)scene.interfaceOrientation,
+          NSStringFromCGRect(scene.coordinateSpace.bounds));
+    if(@available(iOS 16.0, *)) {
+        UIWindowSceneGeometryPreferencesIOS *preferences =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+        [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError * _Nonnull error) {
+            NSLog(@"[LiveContainer] orientation request for %@ failed: %@", reason, error);
+        }];
+    }
+}
+
+static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSString *reason) {
+    LCRequestSceneOrientationMask(LCMaskForInterfaceOrientation(orientation), reason);
+}
+
 __attribute__((constructor))
 static void UIKitGuestHooksInit() {
     if(!NSUserDefaults.lcGuestAppId) return;
@@ -39,6 +149,38 @@ static void UIKitGuestHooksInit() {
             swizzle(UIWindow.class, @selector(setAutorotates:forceUpdateInterfaceOrientation:), @selector(hook_setAutorotates:forceUpdateInterfaceOrientation:));
         }
 
+    }
+
+    // In single app (non-LiveProcess) mode the guest runs in a process launched with LiveContainer's
+    // Info.plist. The scene therefore only knows about LiveContainer's declared orientations, and
+    // legacy rotation requests (statusBarOrientation / UIDevice.orientation) are no-ops for scene
+    // based apps. Restore the guest's own declarations and forward those requests to the scene.
+    if(!NSUserDefaults.isLiveProcess && [UIDevice.currentDevice userInterfaceIdiom] == UIUserInterfaceIdiomPhone) {
+        if(LCOrientationLockDirection == 0 &&
+           class_getInstanceMethod(UIViewController.class, @selector(__supportedInterfaceOrientations))) {
+            swizzle(UIViewController.class, @selector(__supportedInterfaceOrientations), @selector(hook___supportedInterfaceOrientationsLog));
+        } else if(LCOrientationLock != UIInterfaceOrientationUnknown) {
+            // Setting interfaceOrientation in FBSSceneParameters no longer visibly rotates the
+            // scene on modern iOS, so actively request it once the scene is connected.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCRequestSceneOrientation(LCOrientationLock, @"orientation lock");
+            });
+        }
+        if(@available(iOS 16.0, *)) {
+            if(class_getInstanceMethod(UIWindowScene.class, @selector(requestGeometryUpdateWithPreferences:errorHandler:))) {
+                swizzle(UIWindowScene.class, @selector(requestGeometryUpdateWithPreferences:errorHandler:), @selector(hook_requestGeometryUpdateWithPreferences:errorHandler:));
+            }
+            if(class_getInstanceMethod(UIViewController.class, @selector(setNeedsUpdateOfSupportedInterfaceOrientations))) {
+                swizzle(UIViewController.class, @selector(setNeedsUpdateOfSupportedInterfaceOrientations), @selector(hook_setNeedsUpdateOfSupportedInterfaceOrientations));
+            }
+        }
+        if(class_getInstanceMethod(UIApplication.class, NSSelectorFromString(@"setStatusBarOrientation:animated:"))) {
+            swizzle(UIApplication.class, NSSelectorFromString(@"setStatusBarOrientation:animated:"), @selector(hook_setStatusBarOrientation:animated:));
+        }
+        if(class_getInstanceMethod(UIDevice.class, NSSelectorFromString(@"setOrientation:"))) {
+            swizzle(UIDevice.class, NSSelectorFromString(@"setOrientation:"), @selector(hook_setOrientation:));
+        }
+        swizzle(UIViewController.class, @selector(viewWillTransitionToSize:withTransitionCoordinator:), @selector(hook_viewWillTransitionToSize:withTransitionCoordinator:));
     }
 }
 
@@ -743,6 +885,105 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
 - (BOOL)hook_shouldAutorotateToInterfaceOrientation:(NSInteger)orientation {
     return YES;
+}
+
+@end
+
+@implementation UIViewController(LiveContainerOrientationCompat)
+
+// Log (without changing) cases where the app declares landscape support but UIKit reports a
+// portrait-only mask for a controller. This is the diagnostic for the "landscape layout inside a
+// portrait scene" issue; the actual rotation is driven by the request hooks below.
+- (UIInterfaceOrientationMask)hook___supportedInterfaceOrientationsLog {
+    UIInterfaceOrientationMask mask = [self hook___supportedInterfaceOrientationsLog];
+    UIInterfaceOrientationMask declared = LCGuestDeclaredOrientationsMask();
+    if(declared & UIInterfaceOrientationMaskLandscape && (mask & UIInterfaceOrientationMaskLandscape) == 0) {
+        static NSMutableSet<NSString *> *loggedClasses;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            loggedClasses = [NSMutableSet set];
+        });
+        @synchronized(loggedClasses) {
+            NSString *className = NSStringFromClass(self.class);
+            if(![loggedClasses containsObject:className]) {
+                [loggedClasses addObject:className];
+                NSLog(@"[LiveContainer] %@ reports portrait-only mask %lu but guest declares landscape %lu",
+                      className, (unsigned long)mask, (unsigned long)declared);
+            }
+        }
+    }
+    return mask;
+}
+
+- (void)hook_viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [self hook_viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    if(!self.parentViewController) {
+        UIWindowScene *scene = LCActiveWindowScene();
+        NSLog(@"[LiveContainer] root %@ transitioned to %@, scene orientation %ld, bounds %@",
+              NSStringFromClass(self.class), NSStringFromCGSize(size),
+              (long)scene.interfaceOrientation, NSStringFromCGRect(scene.coordinateSpace.bounds));
+    }
+}
+
+// Fullscreen players usually expose a landscape-only mask through their view controller. If UIKit
+// ignores the resulting rotation request (because the scene was created with LiveContainer's
+// orientation set), forward the unambiguous mask to the scene manually.
+- (void)hook_setNeedsUpdateOfSupportedInterfaceOrientations API_AVAILABLE(ios(16.0)) {
+    [self hook_setNeedsUpdateOfSupportedInterfaceOrientations];
+    UIViewController *vc = self;
+    while(vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    UIInterfaceOrientationMask mask = [vc supportedInterfaceOrientations];
+    BOOL hasPortrait = (mask & UIInterfaceOrientationMaskPortrait) != 0;
+    BOOL hasLandscape = (mask & UIInterfaceOrientationMaskLandscape) != 0;
+    if(hasPortrait == hasLandscape) {
+        return;
+    }
+    NSLog(@"[LiveContainer] %@ asked to update supported orientations, top %@ mask %lu",
+          NSStringFromClass(self.class), NSStringFromClass(vc.class), (unsigned long)mask);
+    UIInterfaceOrientationMask requestedMask = hasLandscape
+        ? (mask & UIInterfaceOrientationMaskLandscape)
+        : (mask & UIInterfaceOrientationMaskPortrait);
+    LCRequestSceneOrientationMask(requestedMask, @"supported orientations update");
+}
+
+@end
+
+@implementation UIWindowScene(LiveContainerOrientationCompat)
+
+- (void)hook_requestGeometryUpdateWithPreferences:(id)preferences errorHandler:(void (^)(NSError * _Nonnull))errorHandler API_AVAILABLE(ios(16.0)) {
+    if(@available(iOS 16.0, *)) {
+        if([preferences isKindOfClass:UIWindowSceneGeometryPreferencesIOS.class]) {
+            NSLog(@"[LiveContainer] guest requestGeometryUpdate mask %lu, scene %ld, bounds %@",
+                  (unsigned long)((UIWindowSceneGeometryPreferencesIOS *)preferences).interfaceOrientations,
+                  (long)self.interfaceOrientation, NSStringFromCGRect(self.coordinateSpace.bounds));
+        }
+    }
+    [self hook_requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError * _Nonnull error) {
+        NSLog(@"[LiveContainer] guest geometry update failed: %@", error);
+        if(errorHandler) {
+            errorHandler(error);
+        }
+    }];
+}
+
+@end
+
+@implementation UIApplication(LiveContainerOrientationCompat)
+
+- (void)hook_setStatusBarOrientation:(UIInterfaceOrientation)orientation animated:(BOOL)animated {
+    [self hook_setStatusBarOrientation:orientation animated:animated];
+    LCRequestSceneOrientation(orientation, @"UIApplication.setStatusBarOrientation");
+}
+
+@end
+
+@implementation UIDevice(LiveContainerOrientationCompat)
+
+- (void)hook_setOrientation:(UIDeviceOrientation)orientation {
+    [self hook_setOrientation:orientation];
+    LCRequestSceneOrientation((UIInterfaceOrientation)orientation, @"UIDevice.setOrientation");
 }
 
 @end
