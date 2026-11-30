@@ -14,6 +14,14 @@ BOOL launchURLProcessed = NO;
 // orientations of the host even though they declare landscape support themselves.
 static UIInterfaceOrientationMask LCGuestDeclaredOrientations = 0;
 
+// Diagnostic HUD (enabled only in the diagnostic build below). It must not intercept touches and
+// only exists to let users screenshot the orientation/geometry state without a Mac.
+static void LCOrientationDebugRefresh(void);
+static void LCOrientationDebugSetup(void);
+static NSString *LCOrientationDebugLastRequest = nil;
+static NSString *LCOrientationDebugLastTransition = nil;
+static NSUInteger LCOrientationDebugTransitionCount = 0;
+
 static UIInterfaceOrientationMask LCOrientationMaskFromNames(NSArray *orientations) {
     UIInterfaceOrientationMask mask = 0;
     for(NSString *name in orientations) {
@@ -64,6 +72,25 @@ static UIInterfaceOrientationMask LCMaskForInterfaceOrientation(UIInterfaceOrien
     }
 }
 
+static NSString *LCOrientationName(UIInterfaceOrientation orientation) {
+    switch(orientation) {
+        case UIInterfaceOrientationPortrait: return @"P";
+        case UIInterfaceOrientationPortraitUpsideDown: return @"P↓";
+        case UIInterfaceOrientationLandscapeLeft: return @"L←";
+        case UIInterfaceOrientationLandscapeRight: return @"L→";
+        default: return @"?";
+    }
+}
+
+static NSString *LCOrientationMaskName(UIInterfaceOrientationMask mask) {
+    NSMutableString *name = [NSMutableString string];
+    if(mask & UIInterfaceOrientationMaskPortrait) [name appendString:@"P"];
+    if(mask & UIInterfaceOrientationMaskPortraitUpsideDown) [name appendString:@"P↓"];
+    if(mask & UIInterfaceOrientationMaskLandscapeLeft) [name appendString:@"L←"];
+    if(mask & UIInterfaceOrientationMaskLandscapeRight) [name appendString:@"L→"];
+    return name.length ? name : @"none";
+}
+
 static UIWindowScene* LCActiveWindowScene(void) {
     for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if(![scene isKindOfClass:UIWindowScene.class]) {
@@ -106,17 +133,196 @@ static void LCRequestSceneOrientationMask(UIInterfaceOrientationMask mask, NSStr
     NSLog(@"[LiveContainer] %@ requested orientation mask %lu, current scene %ld, scene bounds %@",
           reason, (unsigned long)mask, (long)scene.interfaceOrientation,
           NSStringFromCGRect(scene.coordinateSpace.bounds));
+    LCOrientationDebugLastRequest = [NSString stringWithFormat:@"%@ %@ from %@",
+                                     reason, LCOrientationMaskName(mask),
+                                     LCOrientationName(scene.interfaceOrientation)];
+    LCOrientationDebugRefresh();
     if(@available(iOS 16.0, *)) {
         UIWindowSceneGeometryPreferencesIOS *preferences =
             [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
         [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError * _Nonnull error) {
             NSLog(@"[LiveContainer] orientation request for %@ failed: %@", reason, error);
+            LCOrientationDebugLastRequest = [NSString stringWithFormat:@"%@ %@ FAILED %@",
+                                             reason, LCOrientationMaskName(mask),
+                                             error.localizedDescription ?: @"unknown"];
+            LCOrientationDebugRefresh();
         }];
     }
 }
 
 static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSString *reason) {
     LCRequestSceneOrientationMask(LCMaskForInterfaceOrientation(orientation), reason);
+}
+
+#pragma mark - Orientation diagnostic HUD
+
+#ifndef LC_ORIENTATION_DEBUG_HUD
+#define LC_ORIENTATION_DEBUG_HUD 1
+#endif
+
+static UIWindow *LCOrientationDebugWindow = nil;
+static UIView *LCOrientationDebugContainer = nil;
+static UILabel *LCOrientationDebugLabel = nil;
+static NSTimer *LCOrientationDebugTimer = nil;
+
+static void LCOrientationDebugRefresh(void) {
+    UILabel *label = LCOrientationDebugLabel;
+    if(!label) {
+        return;
+    }
+    UIWindowScene *scene = LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    if(LCOrientationDebugWindow.windowScene != scene) {
+        // A fullscreen app can move to another scene; follow it so the HUD stays visible.
+        LCOrientationDebugWindow.hidden = YES;
+        [LCOrientationDebugTimer invalidate];
+        LCOrientationDebugTimer = nil;
+        LCOrientationDebugWindow = nil;
+        LCOrientationDebugContainer = nil;
+        LCOrientationDebugLabel = nil;
+        LCOrientationDebugSetup();
+        return;
+    }
+    UIWindow *keyWindow = nil;
+    for(UIWindow *window in scene.windows) {
+        if(window.isKeyWindow) {
+            keyWindow = window;
+            break;
+        }
+    }
+    if(!keyWindow) {
+        keyWindow = scene.windows.firstObject;
+    }
+    UIViewController *root = keyWindow.rootViewController;
+    UIViewController *top = root;
+    NSMutableString *chain = [NSMutableString string];
+    NSUInteger depth = 0;
+    while(top && depth++ < 8) {
+        if(chain.length) {
+            [chain appendString:@" > "];
+        }
+        [chain appendString:NSStringFromClass(top.class)];
+        top = top.presentedViewController;
+    }
+    if(!top) {
+        top = root;
+    }
+    UIView *rootView = root.viewIfLoaded;
+    UIScreen *screen = scene.screen ?: UIScreen.mainScreen;
+    NSUInteger sceneCount = 0;
+    for(UIScene *connected in UIApplication.sharedApplication.connectedScenes) {
+        if([connected isKindOfClass:UIWindowScene.class]) {
+            sceneCount++;
+        }
+    }
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"ORIENT DEBUG — screenshot this\n"];
+    [text appendFormat:@"iOS %@  %@  scenes %lu\n", UIDevice.currentDevice.systemVersion,
+     UIDevice.currentDevice.model, (unsigned long)sceneCount];
+    [text appendFormat:@"bundle %@\n", NSBundle.mainBundle.bundleIdentifier ?: @"?"];
+    [text appendFormat:@"declared %@\n", LCOrientationMaskName(LCGuestDeclaredOrientationsMask())];
+    [text appendFormat:@"lock %@\n", NSUserDefaults.guestAppInfo[@"LCOrientationLock"] ?: @"0"];
+    [text appendFormat:@"scene %@  coords %.0fx%.0f\n", LCOrientationName(scene.interfaceOrientation),
+     scene.coordinateSpace.bounds.size.width, scene.coordinateSpace.bounds.size.height];
+    [text appendFormat:@"screen %.0fx%.0f  native %.0fx%.0f s%.0f\n",
+     screen.bounds.size.width, screen.bounds.size.height,
+     screen.nativeBounds.size.width / screen.scale, screen.nativeBounds.size.height / screen.scale,
+     screen.scale];
+    [text appendFormat:@"root %@ mask %@\n", root ? NSStringFromClass(root.class) : @"nil",
+     root ? LCOrientationMaskName([root supportedInterfaceOrientations]) : @"-"];
+    [text appendFormat:@"top %@ mask %@\n", top ? NSStringFromClass(top.class) : @"nil",
+     top ? LCOrientationMaskName([top supportedInterfaceOrientations]) : @"-"];
+    if(keyWindow) {
+        [text appendFormat:@"win %@ %.0f,%.0f %.0fx%.0f\n", NSStringFromClass(keyWindow.class),
+         keyWindow.frame.origin.x, keyWindow.frame.origin.y,
+         keyWindow.frame.size.width, keyWindow.frame.size.height];
+    } else {
+        [text appendString:@"win nil\n"];
+    }
+    if(rootView) {
+        UIEdgeInsets safe = rootView.safeAreaInsets;
+        CGAffineTransform t = rootView.transform;
+        [text appendFormat:@"view %.0fx%.0f safe %.0f/%.0f/%.0f/%.0f\n",
+         rootView.bounds.size.width, rootView.bounds.size.height,
+         safe.top, safe.left, safe.bottom, safe.right];
+        [text appendFormat:@"xform %.2f %.2f %.2f %.2f\n", t.a, t.b, t.c, t.d];
+    } else {
+        [text appendString:@"view nil\n"];
+    }
+    NSUInteger windowIndex = 0;
+    for(UIWindow *window in scene.windows) {
+        if(windowIndex >= 4) {
+            break;
+        }
+        [text appendFormat:@"w%lu %@ %.0fx%.0f lvl%.0f%@\n", (unsigned long)windowIndex++,
+         NSStringFromClass(window.class), window.frame.size.width, window.frame.size.height,
+         window.windowLevel, window.isKeyWindow ? @" key" : @""];
+    }
+    [text appendFormat:@"chain %@\n", chain.length ? chain : @"-"];
+    [text appendFormat:@"trans %lu last %@\n", (unsigned long)LCOrientationDebugTransitionCount,
+     LCOrientationDebugLastTransition ?: @"-"];
+    [text appendFormat:@"lastReq %@", LCOrientationDebugLastRequest ?: @"-"];
+
+    label.text = text;
+    NSString *logPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lc_orientation_debug.log"];
+    [text writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    CGFloat sceneWidth = scene.coordinateSpace.bounds.size.width;
+    CGFloat sceneHeight = scene.coordinateSpace.bounds.size.height;
+    CGFloat width = MIN(sceneWidth - 16, 430);
+    label.preferredMaxLayoutWidth = width - 12;
+    CGSize labelSize = [label sizeThatFits:CGSizeMake(width - 12, CGFLOAT_MAX)];
+    CGFloat height = MIN(labelSize.height + 12, sceneHeight * 0.55);
+    LCOrientationDebugContainer.frame = CGRectMake(8, sceneHeight - height - 8, width, height);
+    label.frame = CGRectMake(6, 6, width - 12, height - 12);
+}
+
+static void LCOrientationDebugSetup(void) {
+    if(LCOrientationDebugWindow) {
+        LCOrientationDebugRefresh();
+        return;
+    }
+    UIWindowScene *scene = LCActiveWindowScene();
+    if(!scene) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LCOrientationDebugSetup();
+        });
+        return;
+    }
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    window.windowLevel = UIWindowLevelAlert + 100;
+    window.backgroundColor = UIColor.clearColor;
+    window.userInteractionEnabled = NO;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    root.view.userInteractionEnabled = NO;
+    window.rootViewController = root;
+
+    UIView *container = [[UIView alloc] initWithFrame:CGRectZero];
+    container.backgroundColor = [UIColor colorWithWhite:0 alpha:0.66];
+    container.layer.cornerRadius = 6;
+    container.clipsToBounds = YES;
+    container.userInteractionEnabled = NO;
+
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.numberOfLines = 0;
+    label.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+    label.textColor = UIColor.whiteColor;
+    label.userInteractionEnabled = NO;
+    [container addSubview:label];
+    [root.view addSubview:container];
+    window.hidden = NO;
+
+    LCOrientationDebugWindow = window;
+    LCOrientationDebugContainer = container;
+    LCOrientationDebugLabel = label;
+    LCOrientationDebugRefresh();
+    LCOrientationDebugTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        LCOrientationDebugRefresh();
+    }];
 }
 
 __attribute__((constructor))
@@ -190,6 +396,11 @@ static void UIKitGuestHooksInit() {
             swizzle(UIDevice.class, @selector(setValue:forKey:), @selector(hook_setValue:forKey:));
         }
         swizzle(UIViewController.class, @selector(viewWillTransitionToSize:withTransitionCoordinator:), @selector(hook_viewWillTransitionToSize:withTransitionCoordinator:));
+#if LC_ORIENTATION_DEBUG_HUD
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LCOrientationDebugSetup();
+        });
+#endif
     }
 }
 
@@ -926,12 +1137,16 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
 - (void)hook_viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [self hook_viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    UIWindowScene *scene = LCActiveWindowScene();
+    LCOrientationDebugTransitionCount++;
+    LCOrientationDebugLastTransition = [NSString stringWithFormat:@"%.0fx%.0f (%@)",
+                                        size.width, size.height, LCOrientationName(scene.interfaceOrientation)];
     if(!self.parentViewController) {
-        UIWindowScene *scene = LCActiveWindowScene();
         NSLog(@"[LiveContainer] root %@ transitioned to %@, scene orientation %ld, bounds %@",
               NSStringFromClass(self.class), NSStringFromCGSize(size),
               (long)scene.interfaceOrientation, NSStringFromCGRect(scene.coordinateSpace.bounds));
     }
+    LCOrientationDebugRefresh();
 }
 
 // Fullscreen players usually expose a landscape-only mask through their view controller. If UIKit
