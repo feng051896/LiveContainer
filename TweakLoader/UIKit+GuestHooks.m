@@ -154,11 +154,41 @@ static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSStri
     LCRequestSceneOrientationMask(LCMaskForInterfaceOrientation(orientation), reason);
 }
 
+// Old style guest apps create a plain UIWindow and only get a windowScene attached afterwards.
+// On some rotations UIKit updates the scene and calls the controller transitions but leaves that
+// window at the previous orientation's size, which makes the whole UI (and fullscreen video) show
+// up as a landscape-sized canvas inside a portrait screen. Re-align the key window once the
+// rotation completes.
+static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
+    if(!window || !window.isKeyWindow) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGRect target = scene.coordinateSpace.bounds;
+    UIViewController *root = window.rootViewController;
+    if(!CGRectEqualToRect(window.frame, target)) {
+        NSLog(@"[LiveContainer] normalize key window %@ from %@ to %@ (scene %@)",
+              NSStringFromClass(window.class), NSStringFromCGRect(window.frame),
+              NSStringFromCGRect(target), LCOrientationName(scene.interfaceOrientation));
+        window.frame = target;
+    }
+    if(root.isViewLoaded && !CGRectEqualToRect(root.view.frame, window.bounds)) {
+        root.view.frame = window.bounds;
+        [root.view setNeedsLayout];
+    }
+}
+
 #pragma mark - Orientation diagnostic HUD
 
 #ifndef LC_ORIENTATION_DEBUG_HUD
 #define LC_ORIENTATION_DEBUG_HUD 1
 #endif
+
+// Kept disabled in release builds; flip to YES when an on-device HUD is needed again.
+static const BOOL LCEnableOrientationDebugHUD = NO;
 
 static UIWindow *LCOrientationDebugWindow = nil;
 static UIView *LCOrientationDebugContainer = nil;
@@ -280,6 +310,9 @@ static void LCOrientationDebugRefresh(void) {
 }
 
 static void LCOrientationDebugSetup(void) {
+    if(!LCEnableOrientationDebugHUD) {
+        return;
+    }
     if(LCOrientationDebugWindow) {
         LCOrientationDebugRefresh();
         return;
@@ -1145,6 +1178,23 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
         NSLog(@"[LiveContainer] root %@ transitioned to %@, scene orientation %ld, bounds %@",
               NSStringFromClass(self.class), NSStringFromCGSize(size),
               (long)scene.interfaceOrientation, NSStringFromCGRect(scene.coordinateSpace.bounds));
+        UIWindow *keyWindow = self.view.window;
+        if(keyWindow.isKeyWindow) {
+            if(coordinator) {
+                [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                    LCNormalizeKeyWindowGeometry(keyWindow);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        LCNormalizeKeyWindowGeometry(keyWindow);
+                    });
+                }];
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    LCNormalizeKeyWindowGeometry(keyWindow);
+                });
+            }
+        }
     }
     LCOrientationDebugRefresh();
 }
