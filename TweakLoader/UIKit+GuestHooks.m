@@ -159,6 +159,59 @@ static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSStri
 // window at the previous orientation's size, which makes the whole UI (and fullscreen video) show
 // up as a landscape-sized canvas inside a portrait screen. Re-align the key window once the
 // rotation completes.
+static CFTimeInterval LCGuestHooksStartTime = 0;
+
+// Some apps implement fullscreen by simply resizing their window (or root view) to the landscape
+// size without asking the scene to rotate. In that case the scene stays portrait and the
+// landscape layout is clipped to a corner. Detect such a window resize and request the rotation
+// that the app skipped.
+static void LCWindowFrameDidChange(UIWindow *window) {
+    if(NSUserDefaults.isLiveProcess || LCGuestHooksStartTime == 0) {
+        return;
+    }
+    if(CFAbsoluteTimeGetCurrent() - LCGuestHooksStartTime < 1.0) {
+        return;
+    }
+    if(window.windowLevel != UIWindowLevelNormal || window.isHidden) {
+        return;
+    }
+    UIViewController *root = window.rootViewController;
+    if(!root) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGRect sceneBounds = scene.coordinateSpace.bounds;
+    if(sceneBounds.size.width <= 0 || sceneBounds.size.height <= 0) {
+        return;
+    }
+    CGRect frame = window.frame;
+    BOOL windowLandscape = frame.size.width > frame.size.height;
+    BOOL sceneLandscape = sceneBounds.size.width > sceneBounds.size.height;
+    if(windowLandscape == sceneLandscape) {
+        return;
+    }
+    if(windowLandscape) {
+        UIInterfaceOrientationMask mask = [root supportedInterfaceOrientations];
+        if(!(mask & UIInterfaceOrientationMaskLandscape)) {
+            return;
+        }
+        NSLog(@"[LiveContainer] window %@ resized to landscape %@ while scene is portrait %@; requesting landscape",
+              NSStringFromClass(window.class), NSStringFromCGRect(frame), NSStringFromCGRect(sceneBounds));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCRequestSceneOrientationMask(UIInterfaceOrientationMaskLandscapeRight, @"landscape window frame");
+        });
+    } else {
+        NSLog(@"[LiveContainer] window %@ resized to portrait %@ while scene is landscape %@; requesting portrait",
+              NSStringFromClass(window.class), NSStringFromCGRect(frame), NSStringFromCGRect(sceneBounds));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCRequestSceneOrientationMask(UIInterfaceOrientationMaskPortrait, @"portrait window frame");
+        });
+    }
+}
+
 static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
     if(!window || !window.isKeyWindow) {
         return;
@@ -361,6 +414,7 @@ static void LCOrientationDebugSetup(void) {
 __attribute__((constructor))
 static void UIKitGuestHooksInit() {
     if(!NSUserDefaults.lcGuestAppId) return;
+    LCGuestHooksStartTime = CFAbsoluteTimeGetCurrent();
     swizzle(UIApplication.class, @selector(_applicationOpenURLAction:payload:origin:), @selector(hook__applicationOpenURLAction:payload:origin:));
     swizzle(UIApplication.class, @selector(_connectUISceneFromFBSScene:transitionContext:), @selector(hook__connectUISceneFromFBSScene:transitionContext:));
     swizzle(UIApplication.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
@@ -429,6 +483,22 @@ static void UIKitGuestHooksInit() {
             swizzle(UIDevice.class, @selector(setValue:forKey:), @selector(hook_setValue:forKey:));
         }
         swizzle(UIViewController.class, @selector(viewWillTransitionToSize:withTransitionCoordinator:), @selector(hook_viewWillTransitionToSize:withTransitionCoordinator:));
+        // UIWindow inherits setFrame:/setBounds: from UIView; add UIWindow-owned copies before
+        // exchanging so other views are not affected.
+        Method windowSetFrame = class_getInstanceMethod(UIWindow.class, @selector(setFrame:));
+        if(windowSetFrame) {
+            class_addMethod(UIWindow.class, @selector(setFrame:),
+                            method_getImplementation(windowSetFrame),
+                            method_getTypeEncoding(windowSetFrame));
+            swizzle(UIWindow.class, @selector(setFrame:), @selector(hook_setFrame:));
+        }
+        Method windowSetBounds = class_getInstanceMethod(UIWindow.class, @selector(setBounds:));
+        if(windowSetBounds) {
+            class_addMethod(UIWindow.class, @selector(setBounds:),
+                            method_getImplementation(windowSetBounds),
+                            method_getTypeEncoding(windowSetBounds));
+            swizzle(UIWindow.class, @selector(setBounds:), @selector(hook_setBounds:));
+        }
 #if LC_ORIENTATION_DEBUG_HUD
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LCOrientationDebugSetup();
@@ -1270,6 +1340,20 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
 @end
 
+@implementation UIWindow(LiveContainerOrientationCompat)
+
+- (void)hook_setFrame:(CGRect)frame {
+    [self hook_setFrame:frame];
+    LCWindowFrameDidChange(self);
+}
+
+- (void)hook_setBounds:(CGRect)bounds {
+    [self hook_setBounds:bounds];
+    LCWindowFrameDidChange(self);
+}
+
+@end
+
 @implementation UIWindow(hook)
 - (void)hook_setAutorotates:(BOOL)autorotates forceUpdateInterfaceOrientation:(BOOL)force {
     [self hook_setAutorotates:YES forceUpdateInterfaceOrientation:YES];
@@ -1278,6 +1362,7 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 - (void)hook_makeKeyAndVisible {
     [self updateWindowScene];
     [self hook_makeKeyAndVisible];
+    LCWindowFrameDidChange(self);
 }
 - (void)hook_makeKeyWindow {
     [self updateWindowScene];
@@ -1290,6 +1375,9 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 - (void)hook_setHidden:(BOOL)hidden {
     [self updateWindowScene];
     [self hook_setHidden:hidden];
+    if(!hidden) {
+        LCWindowFrameDidChange(self);
+    }
 }
 - (void)updateWindowScene {
     for(UIWindowScene *windowScene in UIApplication.sharedApplication.connectedScenes) {
