@@ -195,12 +195,38 @@ static void LCUpdateSceneOrientationForController(UIViewController *controller) 
 #endif
 
 // Kept disabled in release builds; flip to YES when an on-device HUD is needed again.
-static const BOOL LCEnableOrientationDebugHUD = NO;
+static const BOOL LCEnableOrientationDebugHUD = YES;
 
 static UIWindow *LCOrientationDebugWindow = nil;
 static UIView *LCOrientationDebugContainer = nil;
 static UILabel *LCOrientationDebugLabel = nil;
 static NSTimer *LCOrientationDebugTimer = nil;
+
+static void LCAppendInterestingViews(UIView *view, NSUInteger depth, NSMutableString *out, NSUInteger *count) {
+    if(!view || depth > 6 || *count >= 4) {
+        return;
+    }
+    CGRect frame = view.frame;
+    if(!CGRectIsEmpty(frame)) {
+        BOOL wide = frame.size.width > 480 && frame.size.width > frame.size.height;
+        BOOL transformed = !CGAffineTransformIsIdentity(view.transform);
+        if(wide || transformed) {
+            [out appendFormat:@"\n %@ %.0fx%.0f", NSStringFromClass(view.class),
+             frame.size.width, frame.size.height];
+            if(transformed) {
+                CGAffineTransform t = view.transform;
+                [out appendFormat:@" t%.2f/%.2f/%.2f/%.2f", t.a, t.b, t.c, t.d];
+            }
+            (*count)++;
+        }
+    }
+    for(UIView *subview in view.subviews) {
+        LCAppendInterestingViews(subview, depth + 1, out, count);
+        if(*count >= 4) {
+            break;
+        }
+    }
+}
 
 static void LCOrientationDebugRefresh(void) {
     UILabel *label = LCOrientationDebugLabel;
@@ -211,6 +237,7 @@ static void LCOrientationDebugRefresh(void) {
     if(!scene) {
         return;
     }
+    CGRect sceneBounds = scene.coordinateSpace.bounds;
     if(LCOrientationDebugWindow.windowScene != scene) {
         // A fullscreen app can move to another scene; follow it so the HUD stays visible.
         LCOrientationDebugWindow.hidden = YES;
@@ -272,17 +299,19 @@ static void LCOrientationDebugRefresh(void) {
     [text appendFormat:@"top %@ mask %@\n", top ? NSStringFromClass(top.class) : @"nil",
      top ? LCOrientationMaskName([top supportedInterfaceOrientations]) : @"-"];
     if(keyWindow) {
-        [text appendFormat:@"win %@ %.0f,%.0f %.0fx%.0f\n", NSStringFromClass(keyWindow.class),
+        CGAffineTransform wt = keyWindow.transform;
+        [text appendFormat:@"win %@ %.0f,%.0f %.0fx%.0f wt%.1f\n", NSStringFromClass(keyWindow.class),
          keyWindow.frame.origin.x, keyWindow.frame.origin.y,
-         keyWindow.frame.size.width, keyWindow.frame.size.height];
+         keyWindow.frame.size.width, keyWindow.frame.size.height, wt.a];
     } else {
         [text appendString:@"win nil\n"];
     }
     if(rootView) {
         UIEdgeInsets safe = rootView.safeAreaInsets;
         CGAffineTransform t = rootView.transform;
-        [text appendFormat:@"view %.0fx%.0f safe %.0f/%.0f/%.0f/%.0f\n",
+        [text appendFormat:@"view %.0fx%.0f f%.0f,%.0f safe %.0f/%.0f/%.0f/%.0f\n",
          rootView.bounds.size.width, rootView.bounds.size.height,
+         rootView.frame.origin.x, rootView.frame.origin.y,
          safe.top, safe.left, safe.bottom, safe.right];
         [text appendFormat:@"xform %.2f %.2f %.2f %.2f\n", t.a, t.b, t.c, t.d];
     } else {
@@ -298,6 +327,14 @@ static void LCOrientationDebugRefresh(void) {
          window.windowLevel, window.isKeyWindow ? @" key" : @""];
     }
     [text appendFormat:@"chain %@\n", chain.length ? chain : @"-"];
+    if(keyWindow && sceneBounds.size.width < sceneBounds.size.height) {
+        NSMutableString *tree = [NSMutableString string];
+        NSUInteger interested = 0;
+        LCAppendInterestingViews(keyWindow, 0, tree, &interested);
+        if(interested) {
+            [text appendFormat:@"tree%@\n", tree];
+        }
+    }
     [text appendFormat:@"trans %lu last %@\n", (unsigned long)LCOrientationDebugTransitionCount,
      LCOrientationDebugLastTransition ?: @"-"];
     [text appendFormat:@"lastReq %@", LCOrientationDebugLastRequest ?: @"-"];
