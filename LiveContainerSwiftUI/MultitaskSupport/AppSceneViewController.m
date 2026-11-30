@@ -126,6 +126,19 @@
     [manager registerProcessForAuditToken:processHandle.auditToken];
     UIApplicationSceneSpecification *specification = [UIApplicationSceneSpecification specification];
     
+    // Initialize the guest scene with the orientation of the window scene hosting it instead of
+    // assuming portrait. Otherwise opening a multitask window (or a video app) while the device is
+    // already in landscape gives the guest a portrait scene, so fullscreen video is laid out with
+    // portrait metrics inside a landscape window and appears cropped/shifted.
+    UIInterfaceOrientation initialInterfaceOrientation = self.view.window.windowScene.interfaceOrientation;
+    if(initialInterfaceOrientation == UIInterfaceOrientationUnknown) {
+        initialInterfaceOrientation = UIApplication.sharedApplication.statusBarOrientation;
+    }
+    if(initialInterfaceOrientation == UIInterfaceOrientationUnknown) {
+        initialInterfaceOrientation = UIInterfaceOrientationPortrait;
+    }
+    UIDeviceOrientation initialDeviceOrientation = UIDevice.currentDevice.orientation;
+
     void (^updateSceneSettings)(id) = ^void(UIMutableApplicationSceneSettings *settings) {
         settings.canShowAlerts = YES;
         settings.cornerRadiusConfiguration = [[PrivClass(BSCornerRadiusConfiguration) alloc] initWithTopLeft:self.view.layer.cornerRadius bottomLeft:self.view.layer.cornerRadius bottomRight:self.view.layer.cornerRadius topRight:self.view.layer.cornerRadius];
@@ -135,6 +148,10 @@
         settings.level = 1;
         settings.persistenceIdentifier = self.dataUUID;
         settings.statusBarDisabled = !self.isNativeWindow;
+        [settings setInterfaceOrientation:initialInterfaceOrientation];
+        if(initialDeviceOrientation != UIDeviceOrientationUnknown) {
+            settings.deviceOrientation = initialDeviceOrientation;
+        }
         //settings.previewMaximumSize =
         //settings.deviceOrientationEventsEnabled = YES;
         if(!self.usesHostingControllerAPI) {
@@ -142,7 +159,12 @@
         }
     };
     void (^updateSceneClientSettings)(id) = ^void(UIMutableApplicationSceneClientSettings *clientSettings) {
-        clientSettings.interfaceOrientation = UIInterfaceOrientationPortrait;
+        // The client must agree with the server settings above, otherwise video players that read
+        // the scene's interface orientation keep laying out as if the app were in portrait.
+        clientSettings.interfaceOrientation = initialInterfaceOrientation;
+        if(initialDeviceOrientation != UIDeviceOrientationUnknown) {
+            clientSettings.deviceOrientation = initialDeviceOrientation;
+        }
         clientSettings.statusBarStyle = 0;
     };
 

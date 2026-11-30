@@ -15,6 +15,7 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) bool isAppTerminationRequested;
+- (UIInterfaceOrientation)currentInterfaceOrientation;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -94,9 +95,23 @@
     return self;
 }
 
+- (UIInterfaceOrientation)currentInterfaceOrientation {
+    // UIApplication.statusBarOrientation is deprecated and, in a multi-scene app, may report the
+    // orientation of another scene (or UIInterfaceOrientationUnknown while rotating). Prefer the
+    // window scene that actually hosts this guest window.
+    UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+    if(orientation == UIInterfaceOrientationUnknown) {
+        orientation = UIApp.statusBarOrientation;
+    }
+    if(orientation == UIInterfaceOrientationUnknown) {
+        orientation = UIInterfaceOrientationPortrait;
+    }
+    return orientation;
+}
+
 - (void)setupDecoratedView {
     CGFloat navBarHeight = 44;
-    BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIApp.statusBarOrientation);
+    BOOL isLandscape = UIInterfaceOrientationIsLandscape([self currentInterfaceOrientation]);
     CGRect frame = CGRectMake(0, 0, isLandscape ? 480 : 320, (isLandscape ? 320 : 480) + navBarHeight);
     CGPoint rootViewCenter = self.view.superview.center;
     frame.origin = CGPointMake(rootViewCenter.x - frame.size.width / 2, rootViewCenter.y - frame.size.height / 2);
@@ -373,8 +388,17 @@
 }
 
 - (void)appSceneVCWillActivateScene:(AppSceneViewController *)vc {
-    // Set up initial settings such as frame, safe area, etc
-    [self appSceneVC:vc didUpdateFromSettings:vc.presenter.scene.settings.mutableCopy transitionContext:nil lifecycleActionType:0];
+    // Set up initial settings such as frame, safe area, etc.
+    // The freshly created scene still reports the default (portrait) orientation, so seed the
+    // initial settings with the host window scene's orientation. Otherwise a window/app created
+    // while the device is in landscape starts as portrait and fullscreen video is misaligned.
+    UIMutableApplicationSceneSettings *initialSettings = vc.presenter.scene.settings.mutableCopy;
+    [initialSettings setInterfaceOrientation:[self currentInterfaceOrientation]];
+    UIDeviceOrientation deviceOrientation = UIDevice.currentDevice.orientation;
+    if(deviceOrientation != UIDeviceOrientationUnknown) {
+        initialSettings.deviceOrientation = deviceOrientation;
+    }
+    [self appSceneVC:vc didUpdateFromSettings:initialSettings transitionContext:nil lifecycleActionType:0];
 }
 
 - (void)appSceneVC:(AppSceneViewController*)vc didUpdateFromSettings:(UIMutableApplicationSceneSettings *)baseSettings transitionContext:(id)newContext lifecycleActionType:(uint32_t)actionType {
@@ -525,6 +549,27 @@
     }];
 }
 
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    // A guest scene in a virtual window is normally refreshed from the scene settings diff action.
+    // That callback is not guaranteed on every iOS version/path (and AppSceneVC intentionally skips
+    // viewWillLayoutSubviews when its content view autoresizes), so refresh explicitly after the
+    // window has rotated. Without this a maximized window keeps its old (portrait) frame and the
+    // guest keeps its old interface orientation, which makes landscape/fullscreen video render
+    // shifted or not rotate at all.
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if(!self) {
+            return;
+        }
+        if(self.isMaximized) {
+            [self updateVerticalConstraints];
+        }
+        [self.appSceneVC updateFrameWithSettingsBlock:nil];
+    }];
+}
+
 - (UIEdgeInsets)updateMaximizedSafeAreaWithSettings:(UIMutableApplicationSceneSettings *)settings {
     BOOL bottomWindowBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
     UIEdgeInsets safeAreaInsets = self.view.window.safeAreaInsets;
@@ -544,7 +589,7 @@
     // scale peripheryInsets to match the scale ratio
     settings.peripheryInsets = UIEdgeInsetsMake(settings.peripheryInsets.top/_scaleRatio, settings.peripheryInsets.left/_scaleRatio, settings.peripheryInsets.bottom/_scaleRatio, settings.peripheryInsets.right/_scaleRatio);
     if(UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad) {
-        UIInterfaceOrientation currentOrientation = UIApp.statusBarOrientation;
+        UIInterfaceOrientation currentOrientation = [self currentInterfaceOrientation];
         if(UIInterfaceOrientationIsLandscape(currentOrientation)) {
             safeAreaInsets.top = 0;
         }
