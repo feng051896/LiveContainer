@@ -15,7 +15,10 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) bool isAppTerminationRequested;
+@property(nonatomic) UIInterfaceOrientation lastRequestedHostOrientation;
+@property(nonatomic) CFTimeInterval lastHostOrientationRequestTime;
 - (UIInterfaceOrientation)currentInterfaceOrientation;
+- (void)syncHostOrientationWithGuestOrientation:(UIInterfaceOrientation)guestOrientation;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -107,6 +110,68 @@
         orientation = UIInterfaceOrientationPortrait;
     }
     return orientation;
+}
+
+/// A guest app can rotate itself (e.g. tapping the fullscreen button of a video player) without the
+/// device physically rotating. In that case the hosted scene reports a landscape interface
+/// orientation while the host UIWindowScene stays portrait, so the landscape scene gets laid out
+/// inside a portrait window and only a corner of the content is visible. Rotate the host scene to
+/// match the guest so the window/scene geometry (and all frame math below) line up again.
+- (void)syncHostOrientationWithGuestOrientation:(UIInterfaceOrientation)guestOrientation {
+    if(!UIInterfaceOrientationIsValidInterfaceOrientation(guestOrientation)) {
+        return;
+    }
+    // Keep the previous behaviour on iPad where apps are already windowed per scene.
+    if(UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return;
+    }
+    UIWindowScene *windowScene = self.view.window.windowScene;
+    if(!windowScene) {
+        return;
+    }
+    UIInterfaceOrientation hostOrientation = windowScene.interfaceOrientation;
+    if(!UIInterfaceOrientationIsValidInterfaceOrientation(hostOrientation)) {
+        return;
+    }
+    // Only act when one side is landscape and the other is not. Within the same family the
+    // landscape-left/right ambiguity is harmless and handled by UIKit.
+    if(UIInterfaceOrientationIsLandscape(hostOrientation) == UIInterfaceOrientationIsLandscape(guestOrientation)) {
+        return;
+    }
+
+    // The guest can emit a burst of settings updates while rotating. Debounce duplicate requests
+    // so we don't fight UIKit's geometry transition.
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if(guestOrientation == self.lastRequestedHostOrientation &&
+       now - self.lastHostOrientationRequestTime < 1.0) {
+        return;
+    }
+    self.lastRequestedHostOrientation = guestOrientation;
+    self.lastHostOrientationRequestTime = now;
+
+    if(@available(iOS 16.0, *)) {
+        UIInterfaceOrientationMask mask;
+        switch(guestOrientation) {
+            case UIInterfaceOrientationLandscapeLeft:
+                mask = UIInterfaceOrientationMaskLandscapeLeft;
+                break;
+            case UIInterfaceOrientationLandscapeRight:
+                mask = UIInterfaceOrientationMaskLandscapeRight;
+                break;
+            case UIInterfaceOrientationPortraitUpsideDown:
+                mask = UIInterfaceOrientationMaskPortraitUpsideDown;
+                break;
+            default:
+                mask = UIInterfaceOrientationMaskPortrait;
+                break;
+        }
+        UIWindowSceneGeometryPreferencesIOS *preferences =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+        [windowScene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError * _Nonnull error) {
+            NSLog(@"[LiveContainer] Failed to match host orientation %ld with guest orientation %ld: %@",
+                  (long)windowScene.interfaceOrientation, (long)guestOrientation, error);
+        }];
+    }
 }
 
 - (void)setupDecoratedView {
@@ -402,6 +467,9 @@
 }
 
 - (void)appSceneVC:(AppSceneViewController*)vc didUpdateFromSettings:(UIMutableApplicationSceneSettings *)baseSettings transitionContext:(id)newContext lifecycleActionType:(uint32_t)actionType {
+    // The guest may have rotated itself into/out of fullscreen. Match the host scene first so the
+    // frame calculations below run against the correct window geometry.
+    [self syncHostOrientationWithGuestOrientation:baseSettings.interfaceOrientation];
     [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
         settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
         settings.interfaceOrientation = baseSettings.interfaceOrientation;
