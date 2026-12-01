@@ -19,6 +19,7 @@ static UIInterfaceOrientationMask LCGuestDeclaredOrientations = 0;
 static void LCOrientationDebugRefresh(void);
 static void LCOrientationDebugSetup(void);
 static void LCNormalizeKeyWindowGeometry(UIWindow *window);
+static CFTimeInterval LCLastLandscapeRequestTime = 0;
 static NSString *LCOrientationDebugLastRequest = nil;
 static NSString *LCOrientationDebugLastTransition = nil;
 static NSUInteger LCOrientationDebugTransitionCount = 0;
@@ -131,6 +132,9 @@ static void LCRequestSceneOrientationMask(UIInterfaceOrientationMask mask, NSStr
     }
     lastRequestedMask = mask;
     lastRequestedTime = now;
+    if(mask & UIInterfaceOrientationMaskLandscape) {
+        LCLastLandscapeRequestTime = now;
+    }
     NSLog(@"[LiveContainer] %@ requested orientation mask %lu, current scene %ld, scene bounds %@",
           reason, (unsigned long)mask, (long)scene.interfaceOrientation,
           NSStringFromCGRect(scene.coordinateSpace.bounds));
@@ -165,6 +169,77 @@ static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSStri
     LCRequestSceneOrientationMask(LCMaskForInterfaceOrientation(orientation), reason);
 }
 
+static UIViewController *LCDeepestChildViewController(UIViewController *controller) {
+    UIViewController *current = controller;
+    for(NSUInteger i = 0; i < 8; i++) {
+        UIViewController *next = nil;
+        if([current isKindOfClass:UINavigationController.class]) {
+            next = ((UINavigationController *)current).topViewController;
+        } else if([current isKindOfClass:UITabBarController.class]) {
+            next = ((UITabBarController *)current).selectedViewController;
+        } else if(current.childViewControllers.count > 0) {
+            // Prefer the child whose view is currently on screen; a page controller keeps the
+            // neighbouring pages as children too.
+            for(UIViewController *child in current.childViewControllers) {
+                if(child.isViewLoaded && fabs(child.view.frame.origin.x) <= 1 &&
+                   child.view.frame.size.width > 0) {
+                    next = child;
+                    break;
+                }
+            }
+            if(!next) {
+                next = current.childViewControllers.lastObject;
+            }
+        }
+        if(!next || next == current) {
+            break;
+        }
+        current = next;
+    }
+    return current;
+}
+
+// Some apps keep their reader/page controller at the portrait width inside an already landscape
+// window. Expand the deepest visible child controller to its full-screen container, but only
+// shortly after a landscape request and only when the view spans the full height, sits at the
+// visible page's origin, and is still narrower than the container.
+static void LCFitLandscapeChildController(UIViewController *root, UIWindow *window) {
+    if(!root || !window || LCLastLandscapeRequestTime == 0 ||
+       CFAbsoluteTimeGetCurrent() - LCLastLandscapeRequestTime > 3.0) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGSize sceneSize = scene.coordinateSpace.bounds.size;
+    if(sceneSize.width <= sceneSize.height) {
+        return;
+    }
+    UIViewController *top = LCDeepestChildViewController(root);
+    if(top == root || !top.isViewLoaded) {
+        return;
+    }
+    UIView *view = top.view;
+    CGRect frame = view.frame;
+    if(frame.size.height < sceneSize.height - 2 || frame.size.width >= sceneSize.width - 2) {
+        return;
+    }
+    if(frame.size.width < sceneSize.width * 0.3 || fabs(frame.origin.x) > 1) {
+        return;
+    }
+    UIView *parent = view.superview;
+    CGRect target = parent ? parent.bounds : window.bounds;
+    if(target.size.width < sceneSize.width - 2) {
+        return;
+    }
+    NSLog(@"[LiveContainer] fit landscape child %@ %@ -> %@",
+          NSStringFromClass(top.class), NSStringFromCGRect(frame), NSStringFromCGRect(target));
+    view.frame = target;
+    [view setNeedsLayout];
+    [view layoutIfNeeded];
+}
+
 // If the app presents a controller whose supported orientations are unambiguously landscape (or
 // portrait) but does not ask UIKit to re-evaluate them, the scene stays in the old orientation.
 // This is the path Hongguo takes when "follow device rotation" is disabled: it presents the
@@ -195,6 +270,9 @@ static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
         root.view.frame = window.bounds;
         [root.view setNeedsLayout];
         [root.view layoutIfNeeded];
+    }
+    if(root) {
+        LCFitLandscapeChildController(root, window);
     }
 }
 
