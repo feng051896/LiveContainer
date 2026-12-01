@@ -323,7 +323,6 @@ static void LCFitLandscapeVideoCollection(UIViewController *root, UIWindow *wind
         }
         if(videoLayer.superlayer == cell.layer) {
             videoLayer.frame = cell.bounds;
-            videoLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         }
     }
     [collectionView layoutIfNeeded];
