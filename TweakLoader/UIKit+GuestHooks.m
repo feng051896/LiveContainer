@@ -18,6 +18,7 @@ static UIInterfaceOrientationMask LCGuestDeclaredOrientations = 0;
 // only exists to let users screenshot the orientation/geometry state without a Mac.
 static void LCOrientationDebugRefresh(void);
 static void LCOrientationDebugSetup(void);
+static void LCNormalizeKeyWindowGeometry(UIWindow *window);
 static NSString *LCOrientationDebugLastRequest = nil;
 static NSString *LCOrientationDebugLastTransition = nil;
 static NSUInteger LCOrientationDebugTransitionCount = 0;
@@ -147,6 +148,16 @@ static void LCRequestSceneOrientationMask(UIInterfaceOrientationMask mask, NSStr
                                              error.localizedDescription ?: @"unknown"];
             LCOrientationDebugRefresh();
         }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIWindowScene *currentScene = LCActiveWindowScene();
+            for(UIWindow *window in currentScene.windows) {
+                if(window.isKeyWindow) {
+                    LCNormalizeKeyWindowGeometry(window);
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -158,6 +169,35 @@ static void LCRequestSceneOrientation(UIInterfaceOrientation orientation, NSStri
 // portrait) but does not ask UIKit to re-evaluate them, the scene stays in the old orientation.
 // This is the path Hongguo takes when "follow device rotation" is disabled: it presents the
 // landscape player but never requests a scene rotation.
+// Keep the key window and its root view aligned with the scene after a rotation. This never
+// requests an orientation, so it cannot fight the app's own rotation; it only repairs geometry
+// for windows created by old style apps and attached to the scene by LiveContainer.
+static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
+    if(!window) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGRect target = scene.coordinateSpace.bounds;
+    if(CGRectIsEmpty(target)) {
+        return;
+    }
+    if(!CGRectEqualToRect(window.frame, target)) {
+        NSLog(@"[LiveContainer] normalize window %@ from %@ to %@ (scene %@)",
+              NSStringFromClass(window.class), NSStringFromCGRect(window.frame),
+              NSStringFromCGRect(target), LCOrientationName(scene.interfaceOrientation));
+        window.frame = target;
+    }
+    UIViewController *root = window.rootViewController;
+    if(root.isViewLoaded && !CGRectEqualToRect(root.view.frame, window.bounds)) {
+        root.view.frame = window.bounds;
+        [root.view setNeedsLayout];
+        [root.view layoutIfNeeded];
+    }
+}
+
 static void LCUpdateSceneOrientationForController(UIViewController *controller) {
     if(!controller) {
         return;
@@ -457,6 +497,7 @@ static void UIKitGuestHooksInit() {
                 swizzle(UIViewController.class, @selector(setNeedsUpdateOfSupportedInterfaceOrientations), @selector(hook_setNeedsUpdateOfSupportedInterfaceOrientations));
             }
         }
+        swizzle(UIViewController.class, @selector(viewWillAppear:), @selector(hook_viewWillAppear:));
         if(class_getInstanceMethod(UIViewController.class, @selector(presentViewController:animated:completion:))) {
             swizzle(UIViewController.class, @selector(presentViewController:animated:completion:), @selector(hook_presentViewController:animated:completion:));
         }
@@ -1228,6 +1269,22 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
         NSLog(@"[LiveContainer] root %@ transitioned to %@, scene orientation %ld, bounds %@",
               NSStringFromClass(self.class), NSStringFromCGSize(size),
               (long)scene.interfaceOrientation, NSStringFromCGRect(scene.coordinateSpace.bounds));
+        UIWindow *keyWindow = self.view.window;
+        if(keyWindow.isKeyWindow) {
+            void (^normalize)(void) = ^{
+                LCNormalizeKeyWindowGeometry(keyWindow);
+            };
+            if(coordinator) {
+                [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                    normalize();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), normalize);
+                }];
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), normalize);
+            }
+        }
     }
     LCOrientationDebugRefresh();
 }
@@ -1255,6 +1312,11 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     LCRequestSceneOrientationMask(requestedMask, @"supported orientations update");
 }
 
+- (void)hook_viewWillAppear:(BOOL)animated {
+    [self hook_viewWillAppear:animated];
+    LCUpdateSceneOrientationForController(self);
+}
+
 - (void)hook_presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
     [self hook_presentViewController:viewControllerToPresent animated:flag completion:^{
         if(completion) {
@@ -1271,6 +1333,15 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
             completion();
         }
         LCUpdateSceneOrientationForController(presenting);
+        // Returning from a forced landscape fullscreen while the phone is held portrait should
+        // restore portrait instead of leaving the guest (and the host after exit) sideways.
+        UIDeviceOrientation device = UIDevice.currentDevice.orientation;
+        BOOL devicePortrait = device == UIDeviceOrientationPortrait || device == UIDeviceOrientationPortraitUpsideDown;
+        UIWindowScene *scene = LCActiveWindowScene();
+        if(devicePortrait && scene &&
+           (LCMaskForInterfaceOrientation(scene.interfaceOrientation) & UIInterfaceOrientationMaskLandscape)) {
+            LCRequestSceneOrientationMask(UIInterfaceOrientationMaskPortrait, @"fullscreen dismissed in portrait");
+        }
     }];
 }
 

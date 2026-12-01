@@ -75,7 +75,9 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
                 let defaultInsets = vc.view.window?.safeAreaInsets ?? .zero
                 settings.peripheryInsets = defaultInsets
                 settings.safeAreaInsetsPortrait = defaultInsets
-                settings.deviceOrientation = UIDevice.current.orientation
+                if settings.responds(to: NSSelectorFromString("setDeviceOrientation:")) {
+                    settings.deviceOrientation = UIDevice.current.orientation
+                }
                 // UIApplication.statusBarOrientation is deprecated and, with multiple scenes, may
                 // report another scene's orientation (or unknown while rotating). Use the window
                 // scene that actually hosts this guest window so landscape fullscreen video gets

@@ -54,8 +54,29 @@ class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         self.window = (scene as? UIWindowScene)?.keyWindow
+        // A guest may have forced the scene into landscape for fullscreen video. When the app
+        // library is launched again it must not inherit that orientation.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.restoreHomeOrientation(scene)
+        }
     }
-    
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        restoreHomeOrientation(scene)
+    }
+
+    private func restoreHomeOrientation(_ scene: UIScene) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        guard windowScene.interfaceOrientation != .portrait else { return }
+        // Keep landscape only when the user is physically holding the device sideways.
+        let device = UIDevice.current.orientation
+        if device == .landscapeLeft || device == .landscapeRight { return }
+        if #available(iOS 16.0, *) {
+            let preferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: .portrait)
+            windowScene.requestGeometryUpdate(preferences)
+            window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
 }
 
 

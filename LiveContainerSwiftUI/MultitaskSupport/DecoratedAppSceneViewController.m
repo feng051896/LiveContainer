@@ -417,7 +417,35 @@ static BOOL LCIsValidInterfaceOrientation(UIInterfaceOrientation orientation) {
     }
 }
 
+- (void)restoreHostOrientationAfterGuestExit {
+    if(UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) {
+        return;
+    }
+    UIWindowScene *windowScene = self.view.window.windowScene;
+    if(!windowScene) {
+        return;
+    }
+    UIDeviceOrientation device = UIDevice.currentDevice.orientation;
+    // Only restore when the phone is not physically held sideways; otherwise the user wants the
+    // host to stay in landscape.
+    if(device == UIDeviceOrientationLandscapeLeft || device == UIDeviceOrientationLandscapeRight) {
+        return;
+    }
+    if(!UIInterfaceOrientationIsLandscape(windowScene.interfaceOrientation)) {
+        return;
+    }
+    NSLog(@"[LiveContainer] guest exited in landscape, restoring host portrait (device %ld)", (long)device);
+    if(@available(iOS 16.0, *)) {
+        UIWindowSceneGeometryPreferencesIOS *preferences =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+        [windowScene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError * _Nonnull error) {
+            NSLog(@"[LiveContainer] failed to restore host portrait after guest exit: %@", error);
+        }];
+    }
+}
+
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    [self restoreHostOrientationAfterGuestExit];
     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
     if(isManual || skipTerminationScreen) {
@@ -474,7 +502,7 @@ static BOOL LCIsValidInterfaceOrientation(UIInterfaceOrientation orientation) {
     UIMutableApplicationSceneSettings *initialSettings = vc.presenter.scene.settings.mutableCopy;
     [initialSettings setInterfaceOrientation:[self currentInterfaceOrientation]];
     UIDeviceOrientation deviceOrientation = UIDevice.currentDevice.orientation;
-    if(deviceOrientation != UIDeviceOrientationUnknown) {
+    if(deviceOrientation != UIDeviceOrientationUnknown && [initialSettings respondsToSelector:@selector(setDeviceOrientation:)]) {
         initialSettings.deviceOrientation = deviceOrientation;
     }
     [self appSceneVC:vc didUpdateFromSettings:initialSettings transitionContext:nil lifecycleActionType:0];
@@ -487,7 +515,9 @@ static BOOL LCIsValidInterfaceOrientation(UIInterfaceOrientation orientation) {
     [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
         settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
         settings.interfaceOrientation = baseSettings.interfaceOrientation;
-        settings.deviceOrientation = baseSettings.deviceOrientation;
+        if([settings respondsToSelector:@selector(setDeviceOrientation:)]) {
+            settings.deviceOrientation = baseSettings.deviceOrientation;
+        }
         settings.foreground = YES;
         
         if(self.isMaximized) {
