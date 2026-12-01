@@ -417,6 +417,53 @@ static void LCAppendInterestingViews(UIView *view, NSUInteger depth, NSMutableSt
     }
 }
 
+static BOOL LCLayerLooksLikeVideo(CALayer *layer) {
+    NSString *className = NSStringFromClass(layer.class);
+    for(NSString *key in @[@"Player", @"Video", @"Render", @"Metal", @"GL", @"Surface", @"Display"]) {
+        if([className containsString:key]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static CALayer *LCFindVideoLayer(CALayer *layer, NSInteger depth) {
+    if(!layer || depth > 10) {
+        return nil;
+    }
+    for(CALayer *sub in [layer.sublayers reverseObjectEnumerator]) {
+        CALayer *found = LCFindVideoLayer(sub, depth + 1);
+        if(found) {
+            return found;
+        }
+    }
+    if(LCLayerLooksLikeVideo(layer)) {
+        return layer;
+    }
+    return nil;
+}
+
+// Walk views children-first so the returned host is the deepest view whose own layer tree
+// contains the player/render layer (AVPlayerLayer, AVSampleBufferDisplayLayer, CAMetalLayer,
+// CAEAGLLayer, ...).
+static UIView *LCFindVideoHostView(UIView *view, CALayer **outLayer, NSInteger depth) {
+    if(!view || depth > 14) {
+        return nil;
+    }
+    for(UIView *sub in [view.subviews reverseObjectEnumerator]) {
+        UIView *host = LCFindVideoHostView(sub, outLayer, depth + 1);
+        if(host) {
+            return host;
+        }
+    }
+    CALayer *layer = LCFindVideoLayer(view.layer, 0);
+    if(layer) {
+        *outLayer = layer;
+        return view;
+    }
+    return nil;
+}
+
 static void LCOrientationDebugRefresh(void) {
     UILabel *label = LCOrientationDebugLabel;
     if(!label) {
@@ -537,6 +584,31 @@ static void LCOrientationDebugRefresh(void) {
             [text appendFormat:@"tree%@\n", tree];
         }
     }
+    if(rootView) {
+        CALayer *videoLayer = nil;
+        UIView *hostView = LCFindVideoHostView(rootView, &videoLayer, 0);
+        if(hostView && videoLayer) {
+            NSString *gravity = @"-";
+            if([videoLayer respondsToSelector:NSSelectorFromString(@"videoGravity")]) {
+                gravity = [videoLayer valueForKey:@"videoGravity"] ?: @"-";
+            }
+            [text appendFormat:@"video %@ grav=%@ b%.0fx%.0f\n", NSStringFromClass(videoLayer.class),
+             gravity, videoLayer.bounds.size.width, videoLayer.bounds.size.height];
+            UIView *current = hostView;
+            NSInteger levels = 0;
+            while(current && levels < 6) {
+                [text appendFormat:@" %@ %.0fx%.0f @%.0f,%.0f cm%ld ar%lu%@\n",
+                 NSStringFromClass(current.class), current.frame.size.width, current.frame.size.height,
+                 current.frame.origin.x, current.frame.origin.y, (long)current.contentMode,
+                 (unsigned long)current.autoresizingMask,
+                 [current isKindOfClass:UICollectionViewCell.class] ? @" CELL" : @""];
+                current = current.superview;
+                levels++;
+            }
+        } else {
+            [text appendString:@"video none\n"];
+        }
+    }
     [text appendFormat:@"trans %lu last %@\n", (unsigned long)LCOrientationDebugTransitionCount,
      LCOrientationDebugLastTransition ?: @"-"];
     [text appendFormat:@"lastReq %@", LCOrientationDebugLastRequest ?: @"-"];
@@ -550,7 +622,7 @@ static void LCOrientationDebugRefresh(void) {
     CGFloat width = MIN(sceneWidth - 16, 430);
     label.preferredMaxLayoutWidth = width - 12;
     CGSize labelSize = [label sizeThatFits:CGSizeMake(width - 12, CGFLOAT_MAX)];
-    CGFloat height = MIN(labelSize.height + 12, sceneHeight * 0.7);
+    CGFloat height = MIN(labelSize.height + 12, sceneHeight * 0.85);
     LCOrientationDebugContainer.frame = CGRectMake(8, sceneHeight - height - 8, width, height);
     label.frame = CGRectMake(6, 6, width - 12, height - 12);
 }
