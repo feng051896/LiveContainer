@@ -199,6 +199,136 @@ static UIViewController *LCDeepestChildViewController(UIViewController *controll
     return current;
 }
 
+static BOOL LCLayerLooksLikeVideo(CALayer *layer) {
+    NSString *className = NSStringFromClass(layer.class);
+    for(NSString *key in @[@"Player", @"Video", @"Render", @"Metal", @"GL", @"Surface", @"Display"]) {
+        if([className containsString:key]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static CALayer *LCFindVideoLayer(CALayer *layer, NSInteger depth) {
+    if(!layer || depth > 10) {
+        return nil;
+    }
+    for(CALayer *sub in [layer.sublayers reverseObjectEnumerator]) {
+        CALayer *found = LCFindVideoLayer(sub, depth + 1);
+        if(found) {
+            return found;
+        }
+    }
+    if(LCLayerLooksLikeVideo(layer)) {
+        return layer;
+    }
+    return nil;
+}
+
+static UIView *LCVideoHostView(UIView *view, CALayer *target, NSInteger depth) {
+    if(!view || depth > 12) {
+        return nil;
+    }
+    for(UIView *sub in [view.subviews reverseObjectEnumerator]) {
+        UIView *found = LCVideoHostView(sub, target, depth + 1);
+        if(found) {
+            return found;
+        }
+    }
+    if([view.layer isEqual:target] || [view.layer.sublayers containsObject:target]) {
+        return view;
+    }
+    return nil;
+}
+
+static UICollectionView *LCFindPortraitVideoCollection(UIView *view, CGSize sceneSize, NSInteger depth) {
+    if(!view || depth > 12) {
+        return nil;
+    }
+    for(UIView *sub in [view.subviews reverseObjectEnumerator]) {
+        if([sub isKindOfClass:UICollectionView.class]) {
+            UICollectionView *collectionView = (UICollectionView *)sub;
+            CGRect frame = collectionView.frame;
+            BOOL portraitPage = frame.size.width < sceneSize.width * 0.85 &&
+                                frame.size.height > sceneSize.height;
+            BOOL parentFull = collectionView.superview.bounds.size.width >= sceneSize.width - 2;
+            if(portraitPage && parentFull && LCFindVideoLayer(collectionView.layer, 0)) {
+                return collectionView;
+            }
+        }
+        UICollectionView *found = LCFindPortraitVideoCollection(sub, sceneSize, depth + 1);
+        if(found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+// Hongguo's non-follow-rotation fullscreen keeps a portrait vertical feed (cell 440x866 with a
+// CAMetalLayer 440x248) inside the landscape window. Expand the feed collection view, its flow
+// layout and the visible video cell/host to the landscape bounds. This overrides the app's
+// portrait feed layout: the video may be cropped or stretched depending on its renderer.
+static void LCFitLandscapeVideoCollection(UIViewController *root, UIWindow *window) {
+    if(!root.isViewLoaded || !window || LCLastLandscapeRequestTime == 0 ||
+       CFAbsoluteTimeGetCurrent() - LCLastLandscapeRequestTime > 3.0) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGSize sceneSize = scene.coordinateSpace.bounds.size;
+    if(sceneSize.width <= sceneSize.height) {
+        return;
+    }
+    UICollectionView *collectionView = LCFindPortraitVideoCollection(root.view, sceneSize, 0);
+    if(!collectionView || !collectionView.superview) {
+        return;
+    }
+    CGFloat oldPageHeight = collectionView.bounds.size.height;
+    NSUInteger page = oldPageHeight > 0
+        ? (NSUInteger)(collectionView.contentOffset.y / oldPageHeight + 0.5) : 0;
+    NSLog(@"[LiveContainer] expand video collection %@ %@ -> %@",
+          NSStringFromClass(collectionView.class), NSStringFromCGRect(collectionView.frame),
+          NSStringFromCGRect(collectionView.superview.bounds));
+    collectionView.frame = collectionView.superview.bounds;
+    UICollectionViewLayout *layout = collectionView.collectionViewLayout;
+    if([layout isKindOfClass:UICollectionViewFlowLayout.class]) {
+        UICollectionViewFlowLayout *flow = (UICollectionViewFlowLayout *)layout;
+        flow.itemSize = collectionView.bounds.size;
+        flow.minimumLineSpacing = 0;
+        flow.minimumInteritemSpacing = 0;
+        flow.sectionInset = UIEdgeInsetsZero;
+        [flow invalidateLayout];
+    }
+    [collectionView layoutIfNeeded];
+    collectionView.contentOffset = CGPointMake(0, page * collectionView.bounds.size.height);
+    [collectionView layoutIfNeeded];
+    for(UICollectionViewCell *cell in collectionView.visibleCells) {
+        CALayer *videoLayer = LCFindVideoLayer(cell.layer, 0);
+        if(!videoLayer) {
+            continue;
+        }
+        cell.frame = CGRectMake(0, cell.frame.origin.y,
+                                collectionView.bounds.size.width, collectionView.bounds.size.height);
+        cell.contentView.frame = cell.bounds;
+        [cell setNeedsLayout];
+        [cell layoutIfNeeded];
+        UIView *hostView = LCVideoHostView(cell, videoLayer, 0);
+        if(hostView) {
+            hostView.frame = cell.contentView.bounds;
+            hostView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [hostView setNeedsLayout];
+            [hostView layoutIfNeeded];
+        }
+        if(videoLayer.superlayer == cell.layer) {
+            videoLayer.frame = cell.bounds;
+            videoLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        }
+    }
+    [collectionView layoutIfNeeded];
+}
+
 // Some apps keep their reader/page controller at the portrait width inside an already landscape
 // window. Expand the deepest visible child controller to its full-screen container, but only
 // shortly after a landscape request and only when the view spans the full height, sits at the
@@ -334,6 +464,7 @@ static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
     if(root) {
         LCFitLandscapeChildController(root, window);
         LCFitLandscapeTopmostPage(root, window);
+        LCFitLandscapeVideoCollection(root, window);
     }
 }
 
