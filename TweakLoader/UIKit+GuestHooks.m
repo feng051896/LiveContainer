@@ -243,34 +243,36 @@ static UILabel *LCOrientationDebugLabel = nil;
 static NSTimer *LCOrientationDebugTimer = nil;
 
 static void LCAppendInterestingViews(UIView *view, NSUInteger depth, NSMutableString *out,
-                                     NSUInteger *count, CGFloat sceneWidth, CGFloat sceneHeight) {
-    if(!view || depth > 8 || *count >= 6) {
+                                     NSUInteger *count, CGSize rootSize) {
+    if(!view || depth > 12 || *count >= 5) {
         return;
     }
     CGRect frame = view.frame;
+    CGSize size = frame.size;
     if(!CGRectIsEmpty(frame)) {
-        BOOL wide = frame.size.width > 480 && frame.size.width > frame.size.height;
+        // Skip the full-screen wrapper chain (window, transition, layout, wrapper views) so the
+        // small player/container that actually causes the letterboxing is not pushed out of the
+        // limited HUD space.
+        BOOL fullScreen = fabs(size.width - rootSize.width) < 1.5 &&
+                          fabs(size.height - rootSize.height) < 1.5;
         BOOL transformed = !CGAffineTransformIsIdentity(view.transform);
-        // A player that stayed 440pt wide inside a 956pt wide scene is neither wide nor
-        // transformed, so also keep any view that still covers a significant screen area.
-        BOOL large = sceneWidth > 0 && sceneHeight > 0 &&
-                     frame.size.width * frame.size.height >= sceneWidth * sceneHeight * 0.12 &&
-                     frame.size.width >= 160 && frame.size.height >= 80;
-        if(wide || transformed || large) {
+        BOOL candidate = transformed ||
+                         (!fullScreen && size.width >= 120 && size.height >= 120 &&
+                          size.width * size.height >= rootSize.width * rootSize.height * 0.05);
+        if(candidate) {
             CGAffineTransform t = view.transform;
-            CGRect bounds = view.bounds;
             UIView *superview = view.superview;
-            [out appendFormat:@"\n %@ %.0fx%.0f f%.0f,%.0f b%.0fx%.0f p=%@ t%.2f/%.2f/%.2f/%.2f",
-             NSStringFromClass(view.class), frame.size.width, frame.size.height,
-             frame.origin.x, frame.origin.y, bounds.size.width, bounds.size.height,
+            [out appendFormat:@"\n %@ %.0fx%.0f f%.0f,%.0f p=%@ t%.1f/%.1f/%.1f/%.1f",
+             NSStringFromClass(view.class), size.width, size.height,
+             frame.origin.x, frame.origin.y,
              superview ? NSStringFromClass(superview.class) : @"-",
              t.a, t.b, t.c, t.d];
             (*count)++;
         }
     }
     for(UIView *subview in view.subviews) {
-        LCAppendInterestingViews(subview, depth + 1, out, count, sceneWidth, sceneHeight);
-        if(*count >= 6) {
+        LCAppendInterestingViews(subview, depth + 1, out, count, rootSize);
+        if(*count >= 5) {
             break;
         }
     }
@@ -285,7 +287,6 @@ static void LCOrientationDebugRefresh(void) {
     if(!scene) {
         return;
     }
-    CGRect sceneBounds = scene.coordinateSpace.bounds;
     if(LCOrientationDebugWindow.windowScene != scene) {
         // A fullscreen app can move to another scene; follow it so the HUD stays visible.
         LCOrientationDebugWindow.hidden = YES;
@@ -389,11 +390,10 @@ static void LCOrientationDebugRefresh(void) {
          window.windowLevel, window.isKeyWindow ? @" key" : @""];
     }
     [text appendFormat:@"chain %@\n", chain.length ? chain : @"-"];
-    if(keyWindow) {
+    if(rootView) {
         NSMutableString *tree = [NSMutableString string];
         NSUInteger interested = 0;
-        LCAppendInterestingViews(keyWindow, 0, tree, &interested,
-                                 sceneBounds.size.width, sceneBounds.size.height);
+        LCAppendInterestingViews(rootView, 0, tree, &interested, rootView.bounds.size);
         if(interested) {
             [text appendFormat:@"tree%@\n", tree];
         }
@@ -411,7 +411,7 @@ static void LCOrientationDebugRefresh(void) {
     CGFloat width = MIN(sceneWidth - 16, 430);
     label.preferredMaxLayoutWidth = width - 12;
     CGSize labelSize = [label sizeThatFits:CGSizeMake(width - 12, CGFLOAT_MAX)];
-    CGFloat height = MIN(labelSize.height + 12, sceneHeight * 0.55);
+    CGFloat height = MIN(labelSize.height + 12, sceneHeight * 0.7);
     LCOrientationDebugContainer.frame = CGRectMake(8, sceneHeight - height - 8, width, height);
     label.frame = CGRectMake(6, 6, width - 12, height - 12);
 }
