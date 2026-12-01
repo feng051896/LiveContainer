@@ -149,7 +149,7 @@
         settings.persistenceIdentifier = self.dataUUID;
         settings.statusBarDisabled = !self.isNativeWindow;
         [settings setInterfaceOrientation:initialInterfaceOrientation];
-        if(initialDeviceOrientation != UIDeviceOrientationUnknown) {
+        if(initialDeviceOrientation != UIDeviceOrientationUnknown && [settings respondsToSelector:@selector(setDeviceOrientation:)]) {
             settings.deviceOrientation = initialDeviceOrientation;
         }
         //settings.previewMaximumSize =
@@ -162,7 +162,9 @@
         // The client must agree with the server settings above, otherwise video players that read
         // the scene's interface orientation keep laying out as if the app were in portrait.
         clientSettings.interfaceOrientation = initialInterfaceOrientation;
-        if(initialDeviceOrientation != UIDeviceOrientationUnknown) {
+        // UIMutableApplicationSceneClientSettings no longer implements setDeviceOrientation: on
+        // iOS 27; calling it unconditionally crashes while setting up the app presenter.
+        if(initialDeviceOrientation != UIDeviceOrientationUnknown && [clientSettings respondsToSelector:@selector(setDeviceOrientation:)]) {
             clientSettings.deviceOrientation = initialDeviceOrientation;
         }
         clientSettings.statusBarStyle = 0;
@@ -294,7 +296,9 @@
             return;
         }
         [self updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-            settings.deviceOrientation = UIDevice.currentDevice.orientation;
+            if([settings respondsToSelector:@selector(setDeviceOrientation:)]) {
+                settings.deviceOrientation = UIDevice.currentDevice.orientation;
+            }
             settings.interfaceOrientation = self.view.window.windowScene.interfaceOrientation;
             CGRect frame = self.view.frame;
             if(!self.usesHostingControllerAPI) {
