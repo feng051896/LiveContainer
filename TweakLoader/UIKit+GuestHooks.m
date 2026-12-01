@@ -240,6 +240,66 @@ static void LCFitLandscapeChildController(UIViewController *root, UIWindow *wind
     [view layoutIfNeeded];
 }
 
+// The fullscreen player is not always a child controller: Hongguo adds a full screen dimming
+// overlay and puts the portrait sized video container inside it as a plain view. Walk the view
+// tree topmost-first and expand the first visible, full height but narrow page to its parent.
+static UIView *LCFindTopmostPortraitPage(UIView *view, CGSize sceneSize, NSInteger depth) {
+    if(!view || depth > 12) {
+        return nil;
+    }
+    for(UIView *sub in [view.subviews reverseObjectEnumerator]) {
+        CGRect frame = sub.frame;
+        BOOL fullHeight = fabs(frame.size.height - sceneSize.height) <= 2;
+        BOOL narrow = frame.size.width > sceneSize.width * 0.25 &&
+                      frame.size.width < sceneSize.width * 0.85;
+        BOOL visible = fabs(frame.origin.x) <= 1 && frame.origin.y >= -1;
+        BOOL parentFull = view.bounds.size.width >= sceneSize.width - 2;
+        if(fullHeight && narrow && visible && parentFull && ![sub isKindOfClass:UIScrollView.class]) {
+            return sub;
+        }
+        UIView *found = LCFindTopmostPortraitPage(sub, sceneSize, depth + 1);
+        if(found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static void LCFitLandscapeTopmostPage(UIViewController *root, UIWindow *window) {
+    if(!root.isViewLoaded || !window || LCLastLandscapeRequestTime == 0 ||
+       CFAbsoluteTimeGetCurrent() - LCLastLandscapeRequestTime > 3.0) {
+        return;
+    }
+    UIWindowScene *scene = window.windowScene ?: LCActiveWindowScene();
+    if(!scene) {
+        return;
+    }
+    CGSize sceneSize = scene.coordinateSpace.bounds.size;
+    if(sceneSize.width <= sceneSize.height) {
+        return;
+    }
+    UIView *page = LCFindTopmostPortraitPage(root.view, sceneSize, 0);
+    UIView *parent = page.superview;
+    if(!page || !parent || parent.bounds.size.width < sceneSize.width - 2) {
+        return;
+    }
+    NSLog(@"[LiveContainer] fit landscape page %@ %@ -> %@",
+          NSStringFromClass(page.class), NSStringFromCGRect(page.frame),
+          NSStringFromCGRect(parent.bounds));
+    page.frame = parent.bounds;
+    [page setNeedsLayout];
+    [page layoutIfNeeded];
+    for(UIView *child in page.subviews) {
+        if(fabs(child.frame.size.height - page.bounds.size.height) <= 2 &&
+           child.frame.size.width < page.bounds.size.width - 2 &&
+           ![child isKindOfClass:UIScrollView.class]) {
+            child.frame = page.bounds;
+            [child setNeedsLayout];
+            [child layoutIfNeeded];
+        }
+    }
+}
+
 // If the app presents a controller whose supported orientations are unambiguously landscape (or
 // portrait) but does not ask UIKit to re-evaluate them, the scene stays in the old orientation.
 // This is the path Hongguo takes when "follow device rotation" is disabled: it presents the
@@ -273,6 +333,7 @@ static void LCNormalizeKeyWindowGeometry(UIWindow *window) {
     }
     if(root) {
         LCFitLandscapeChildController(root, window);
+        LCFitLandscapeTopmostPage(root, window);
     }
 }
 
