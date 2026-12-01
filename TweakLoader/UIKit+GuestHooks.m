@@ -242,27 +242,35 @@ static UIView *LCOrientationDebugContainer = nil;
 static UILabel *LCOrientationDebugLabel = nil;
 static NSTimer *LCOrientationDebugTimer = nil;
 
-static void LCAppendInterestingViews(UIView *view, NSUInteger depth, NSMutableString *out, NSUInteger *count) {
-    if(!view || depth > 6 || *count >= 4) {
+static void LCAppendInterestingViews(UIView *view, NSUInteger depth, NSMutableString *out,
+                                     NSUInteger *count, CGFloat sceneWidth, CGFloat sceneHeight) {
+    if(!view || depth > 8 || *count >= 6) {
         return;
     }
     CGRect frame = view.frame;
     if(!CGRectIsEmpty(frame)) {
         BOOL wide = frame.size.width > 480 && frame.size.width > frame.size.height;
         BOOL transformed = !CGAffineTransformIsIdentity(view.transform);
-        if(wide || transformed) {
-            [out appendFormat:@"\n %@ %.0fx%.0f", NSStringFromClass(view.class),
-             frame.size.width, frame.size.height];
-            if(transformed) {
-                CGAffineTransform t = view.transform;
-                [out appendFormat:@" t%.2f/%.2f/%.2f/%.2f", t.a, t.b, t.c, t.d];
-            }
+        // A player that stayed 440pt wide inside a 956pt wide scene is neither wide nor
+        // transformed, so also keep any view that still covers a significant screen area.
+        BOOL large = sceneWidth > 0 && sceneHeight > 0 &&
+                     frame.size.width * frame.size.height >= sceneWidth * sceneHeight * 0.12 &&
+                     frame.size.width >= 160 && frame.size.height >= 80;
+        if(wide || transformed || large) {
+            CGAffineTransform t = view.transform;
+            CGRect bounds = view.bounds;
+            UIView *superview = view.superview;
+            [out appendFormat:@"\n %@ %.0fx%.0f f%.0f,%.0f b%.0fx%.0f p=%@ t%.2f/%.2f/%.2f/%.2f",
+             NSStringFromClass(view.class), frame.size.width, frame.size.height,
+             frame.origin.x, frame.origin.y, bounds.size.width, bounds.size.height,
+             superview ? NSStringFromClass(superview.class) : @"-",
+             t.a, t.b, t.c, t.d];
             (*count)++;
         }
     }
     for(UIView *subview in view.subviews) {
-        LCAppendInterestingViews(subview, depth + 1, out, count);
-        if(*count >= 4) {
+        LCAppendInterestingViews(subview, depth + 1, out, count, sceneWidth, sceneHeight);
+        if(*count >= 6) {
             break;
         }
     }
@@ -301,17 +309,22 @@ static void LCOrientationDebugRefresh(void) {
     }
     UIViewController *root = keyWindow.rootViewController;
     UIViewController *top = root;
-    NSMutableString *chain = [NSMutableString string];
     NSUInteger depth = 0;
-    while(top && depth++ < 8) {
+    while(top.presentedViewController && depth++ < 8) {
+        top = top.presentedViewController;
+    }
+    NSMutableString *chain = [NSMutableString string];
+    UIViewController *current = root;
+    NSUInteger chainDepth = 0;
+    while(current && chainDepth++ < 8) {
         if(chain.length) {
             [chain appendString:@" > "];
         }
-        [chain appendString:NSStringFromClass(top.class)];
-        top = top.presentedViewController;
-    }
-    if(!top) {
-        top = root;
+        [chain appendString:NSStringFromClass(current.class)];
+        if(current == top) {
+            break;
+        }
+        current = current.presentedViewController;
     }
     UIView *rootView = root.viewIfLoaded;
     UIScreen *screen = scene.screen ?: UIScreen.mainScreen;
@@ -338,6 +351,15 @@ static void LCOrientationDebugRefresh(void) {
      root ? LCOrientationMaskName([root supportedInterfaceOrientations]) : @"-"];
     [text appendFormat:@"top %@ mask %@\n", top ? NSStringFromClass(top.class) : @"nil",
      top ? LCOrientationMaskName([top supportedInterfaceOrientations]) : @"-"];
+    if(top.isViewLoaded) {
+        UIView *topView = top.view;
+        CGAffineTransform tt = topView.transform;
+        [text appendFormat:@"topv %.0fx%.0f f%.0f,%.0f b%.0fx%.0f t%.2f/%.2f/%.2f/%.2f\n",
+         topView.frame.size.width, topView.frame.size.height,
+         topView.frame.origin.x, topView.frame.origin.y,
+         topView.bounds.size.width, topView.bounds.size.height,
+         tt.a, tt.b, tt.c, tt.d];
+    }
     if(keyWindow) {
         CGAffineTransform wt = keyWindow.transform;
         [text appendFormat:@"win %@ %.0f,%.0f %.0fx%.0f wt%.1f\n", NSStringFromClass(keyWindow.class),
@@ -367,10 +389,11 @@ static void LCOrientationDebugRefresh(void) {
          window.windowLevel, window.isKeyWindow ? @" key" : @""];
     }
     [text appendFormat:@"chain %@\n", chain.length ? chain : @"-"];
-    if(keyWindow && sceneBounds.size.width < sceneBounds.size.height) {
+    if(keyWindow) {
         NSMutableString *tree = [NSMutableString string];
         NSUInteger interested = 0;
-        LCAppendInterestingViews(keyWindow, 0, tree, &interested);
+        LCAppendInterestingViews(keyWindow, 0, tree, &interested,
+                                 sceneBounds.size.width, sceneBounds.size.height);
         if(interested) {
             [text appendFormat:@"tree%@\n", tree];
         }
